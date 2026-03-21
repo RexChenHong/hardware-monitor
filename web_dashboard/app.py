@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-硬體監控儀表板 - Web 版 (v10.0)
+硬體監控儀表板 - Web 版 (v10.1)
 Framework: NiceGUI
 風格: Cyberpunk HUD
 Port: 8052
+Fix: 修正多連線導致的資料競爭問題
 """
 
 import asyncio
@@ -12,7 +13,7 @@ from collections import deque
 from datetime import datetime
 
 import psutil
-from nicegui import ui
+from nicegui import ui, app
 
 # GPU 支援
 HAS_NVIDIA = False
@@ -59,53 +60,56 @@ class MonitorData:
         self.net = {'up': 0, 'down': 0}
         self.net_io_last = psutil.net_io_counters()
         self.time_last = time.time()
+        self._lock = asyncio.Lock()  # 🔒 加鎖防止競爭
 
     def reset_peaks(self):
         for key in self.metrics:
             self.metrics[key]['peak'] = self.metrics[key]['val']
         self.start_time = time.time()
 
-    def update(self):
-        # CPU & RAM
-        cpu = psutil.cpu_percent()
-        ram = psutil.virtual_memory().percent
+    async def update(self):
+        """更新資料（非同步，帶鎖）"""
+        async with self._lock:
+            # CPU & RAM
+            cpu = psutil.cpu_percent()
+            ram = psutil.virtual_memory().percent
 
-        self.metrics['CPU']['val'] = cpu
-        self.metrics['CPU']['hist'].append(cpu)
-        self.metrics['CPU']['peak'] = max(self.metrics['CPU']['peak'], cpu)
+            self.metrics['CPU']['val'] = cpu
+            self.metrics['CPU']['hist'].append(cpu)
+            self.metrics['CPU']['peak'] = max(self.metrics['CPU']['peak'], cpu)
 
-        self.metrics['RAM']['val'] = ram
-        self.metrics['RAM']['hist'].append(ram)
-        self.metrics['RAM']['peak'] = max(self.metrics['RAM']['peak'], ram)
+            self.metrics['RAM']['val'] = ram
+            self.metrics['RAM']['hist'].append(ram)
+            self.metrics['RAM']['peak'] = max(self.metrics['RAM']['peak'], ram)
 
-        # GPU
-        if HAS_NVIDIA:
-            try:
-                handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-                util = pynvml.nvmlDeviceGetUtilizationRates(handle)
-                mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
-                gpu = util.gpu
-                vram = (mem.used / mem.total) * 100
+            # GPU
+            if HAS_NVIDIA:
+                try:
+                    handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                    util = pynvml.nvmlDeviceGetUtilizationRates(handle)
+                    mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+                    gpu = util.gpu
+                    vram = (mem.used / mem.total) * 100
 
-                self.metrics['GPU']['val'] = gpu
-                self.metrics['GPU']['hist'].append(gpu)
-                self.metrics['GPU']['peak'] = max(self.metrics['GPU']['peak'], gpu)
+                    self.metrics['GPU']['val'] = gpu
+                    self.metrics['GPU']['hist'].append(gpu)
+                    self.metrics['GPU']['peak'] = max(self.metrics['GPU']['peak'], gpu)
 
-                self.metrics['VRAM']['val'] = vram
-                self.metrics['VRAM']['hist'].append(vram)
-                self.metrics['VRAM']['peak'] = max(self.metrics['VRAM']['peak'], vram)
-            except Exception:
-                pass
+                    self.metrics['VRAM']['val'] = vram
+                    self.metrics['VRAM']['hist'].append(vram)
+                    self.metrics['VRAM']['peak'] = max(self.metrics['VRAM']['peak'], vram)
+                except Exception:
+                    pass
 
-        # Network
-        net = psutil.net_io_counters()
-        now = time.time()
-        dt = now - self.time_last
-        if dt > 0:
-            self.net['up'] = (net.bytes_sent - self.net_io_last.bytes_sent) * 8 / 1_000_000 / dt
-            self.net['down'] = (net.bytes_recv - self.net_io_last.bytes_recv) * 8 / 1_000_000 / dt
-        self.net_io_last = net
-        self.time_last = now
+            # Network
+            net = psutil.net_io_counters()
+            now = time.time()
+            dt = now - self.time_last
+            if dt > 0:
+                self.net['up'] = (net.bytes_sent - self.net_io_last.bytes_sent) * 8 / 1_000_000 / dt
+                self.net['down'] = (net.bytes_recv - self.net_io_last.bytes_recv) * 8 / 1_000_000 / dt
+            self.net_io_last = net
+            self.time_last = now
 
     def get_uptime(self) -> str:
         elapsed = time.time() - self.start_time
@@ -114,7 +118,18 @@ class MonitorData:
         s = int(elapsed % 60)
         return f"{h:02d}:{m:02d}:{s:02d}"
 
+# 全域資料實例
 data = MonitorData()
+
+# 註冊的客戶端（用於廣播更新）
+registered_clients = set()
+
+# ============ 全域資料更新任務（單例）============
+async def global_data_updater():
+    """唯一的資料更新任務，所有頁面共用"""
+    while True:
+        await data.update()
+        await asyncio.sleep(REFRESH_MS / 1000)
 
 # ============ UI 元件 ============
 def create_metric_card(name: str, label: str):
@@ -152,7 +167,7 @@ async def main_page():
 
         # ===== Header =====
         with ui.row().classes('w-full items-center justify-between'):
-            ui.label('SYSTEM_MONITOR // V10.0_WEB').classes('text-lg font-bold').style(
+            ui.label('SYSTEM_MONITOR // V10.1_WEB').classes('text-lg font-bold').style(
                 f'color: {THEME["cyan_glow"]}; font-family: Consolas, monospace; letter-spacing: 2px;'
             )
             async def do_reset():
@@ -284,12 +299,10 @@ async def main_page():
                             ui.label('SYS_TIME').classes('text-xs font-bold').style(f'color: {THEME["text_dim"]}; font-family: Consolas, monospace;')
                             time_label = ui.label('00:00:00').classes('text-lg font-bold').style(f'color: {THEME["text_main"]}; font-family: Consolas, monospace;')
 
-    # ===== 更新迴圈 =====
-    async def update_loop():
+    # ===== UI 更新迴圈（只讀取資料，不更新資料）=====
+    async def ui_update_loop():
         while True:
-            data.update()
-
-            # 更新指標
+            # 更新指標（只讀取）
             cpu_val.text = f"{data.metrics['CPU']['val']:04.1f}%"
             cpu_peak.text = f"{data.metrics['CPU']['peak']:04.1f}%"
             ram_val.text = f"{data.metrics['RAM']['val']:04.1f}%"
@@ -319,8 +332,15 @@ async def main_page():
 
             await asyncio.sleep(REFRESH_MS / 1000)
 
-    # 啟動更新迴圈
-    ui.context.client.on_connect(lambda: asyncio.create_task(update_loop()))
+    # 啟動此頁面的 UI 更新迴圈
+    asyncio.create_task(ui_update_loop())
+
+# ============ 啟動時啟動全域資料更新任務 ============
+@app.on_startup
+async def startup():
+    """應用啟動時，啟動唯一的資料更新任務"""
+    asyncio.create_task(global_data_updater())
+    print("✓ 全域資料更新任務已啟動")
 
 # ============ 啟動 ============
 if __name__ == '__main__':
